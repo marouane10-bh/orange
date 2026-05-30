@@ -1,0 +1,161 @@
+{{- if .Values.kogito.enabled }}
+---
+# ── Kogito Process Service Deployment ────────────────────────
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kogito-loan-process
+  namespace: {{ .Values.kogito.namespace }}
+  labels:
+    app: kogito-loan-process
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version }}
+    app.kubernetes.io/managed-by: Helm
+spec:
+  replicas: {{ .Values.kogito.replicaCount }}
+  selector:
+    matchLabels:
+      app: kogito-loan-process
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: kogito-loan-process
+        version: {{ .Values.kogito.image.tag | quote }}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/path: "/q/metrics"
+        prometheus.io/port: "8080"
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    spec:
+      serviceAccountName: kogito-loan-sa
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        fsGroup: 1000
+      containers:
+        - name: kogito-loan-process
+          image: {{ .Values.global.imageRegistry }}/{{ .Values.kogito.image.repository }}:{{ .Values.kogito.image.tag }}
+          imagePullPolicy: {{ .Values.global.imagePullPolicy }}
+          ports:
+            - containerPort: 8080
+              name: http
+          env:
+            - name: DB_HOST
+              value: {{ .Values.kogito.config.db.host | quote }}
+            - name: DB_PORT
+              value: {{ .Values.kogito.config.db.port | quote }}
+            - name: DB_NAME
+              value: {{ .Values.kogito.config.db.name | quote }}
+            - name: DB_USER
+              valueFrom:
+                secretKeyRef:
+                  name: kogito-db-secret
+                  key: DB_USER
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: kogito-db-secret
+                  key: DB_PASSWORD
+            - name: KAFKA_BOOTSTRAP
+              value: {{ .Values.kogito.config.kafka.bootstrap | quote }}
+            - name: KEYCLOAK_URL
+              value: {{ .Values.kogito.config.keycloak.url | quote }}
+            - name: KEYCLOAK_REALM
+              value: {{ .Values.kogito.config.keycloak.realm | quote }}
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: {{ .Values.kogito.config.otel.endpoint | quote }}
+            - name: ENV
+              value: {{ .Values.global.environment | quote }}
+          resources:
+            {{- toYaml .Values.kogito.resources | nindent 12 }}
+          livenessProbe:
+            httpGet:
+              path: /q/health/live
+              port: 8080
+            initialDelaySeconds: 30
+            periodSeconds: 15
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /q/health/ready
+              port: 8080
+            initialDelaySeconds: 20
+            periodSeconds: 10
+            failureThreshold: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kogito-loan-process
+  namespace: {{ .Values.kogito.namespace }}
+spec:
+  selector:
+    app: kogito-loan-process
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8080
+
+{{- if .Values.kogito.autoscaling.enabled }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: kogito-loan-hpa
+  namespace: {{ .Values.kogito.namespace }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: kogito-loan-process
+  minReplicas: {{ .Values.kogito.autoscaling.minReplicas }}
+  maxReplicas: {{ .Values.kogito.autoscaling.maxReplicas }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.kogito.autoscaling.targetCPUUtilizationPercentage }}
+{{- end }}
+
+{{- if .Values.kogito.ingress.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: kogito-loan-ingress
+  namespace: {{ .Values.kogito.namespace }}
+  annotations:
+    nginx.ingress.kubernetes.io/ssl-redirect: "false"
+spec:
+  ingressClassName: {{ .Values.kogito.ingress.className }}
+  rules:
+    - host: {{ .Values.kogito.ingress.host }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: kogito-loan-process
+                port:
+                  number: 80
+{{- end }}
+{{- end }}

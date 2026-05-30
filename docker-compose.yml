@@ -1,0 +1,324 @@
+version: "3.9"
+
+# ================================================================
+# PoC Camunda7 → Kogito — Docker Compose SELF-CONTAINED
+# ✅ Aucune installation Java/Maven requise sur la machine hôte
+# ✅ Tout le build se fait DANS Docker via multi-stage Dockerfiles
+# ✅ Un seul "docker-compose up --build" suffit
+#
+# Usage Windows PowerShell :
+#   docker-compose up --build           ← premier lancement (build)
+#   docker-compose up                   ← relances suivantes (rapide)
+#   docker-compose down                 ← arrêt
+#   docker-compose down -v              ← arrêt + suppression données
+# ================================================================
+
+networks:
+  poc-network:
+    driver: bridge
+    name: poc-network
+
+volumes:
+  postgres-camunda-data:
+  postgres-kogito-data:
+  kafka-data:
+  grafana-data:
+  prometheus-data:
+  maven-cache-camunda:    # cache Maven partagé entre builds Camunda
+  maven-cache-kogito:     # cache Maven partagé entre builds Kogito
+
+# ──────────────────────────────────────────────────────────────
+# INFRASTRUCTURE
+# ──────────────────────────────────────────────────────────────
+services:
+
+  # ── PostgreSQL — Camunda 7 ─────────────────────────────────
+  postgres-camunda:
+    image: postgres:15-alpine
+    container_name: postgres-camunda
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: camunda7
+      POSTGRES_USER: camunda
+      POSTGRES_PASSWORD: camunda123
+      PGDATA: /var/lib/postgresql/data/pgdata
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-camunda-data:/var/lib/postgresql/data
+      - ./infrastructure/postgresql/init-camunda.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U camunda -d camunda7"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks:
+      - poc-network
+
+  # ── PostgreSQL — Kogito ────────────────────────────────────
+  postgres-kogito:
+    image: postgres:15-alpine
+    container_name: postgres-kogito
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: kogito
+      POSTGRES_USER: kogito
+      POSTGRES_PASSWORD: kogito123
+      PGDATA: /var/lib/postgresql/data/pgdata
+    ports:
+      - "5433:5432"
+    volumes:
+      - postgres-kogito-data:/var/lib/postgresql/data
+      - ./infrastructure/postgresql/init-kogito.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U kogito -d kogito"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks:
+      - poc-network
+
+  # ── Zookeeper ──────────────────────────────────────────────
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.6.0
+    container_name: zookeeper
+    restart: unless-stopped
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+      ZOOKEEPER_LOG4J_ROOT_LOGLEVEL: WARN
+    networks:
+      - poc-network
+    healthcheck:
+      test: ["CMD-SHELL", "echo ruok | nc localhost 2181 | grep imok"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  # ── Kafka ──────────────────────────────────────────────────
+  kafka:
+    image: confluentinc/cp-kafka:7.6.0
+    container_name: kafka
+    restart: unless-stopped
+    depends_on:
+      zookeeper:
+        condition: service_healthy
+    ports:
+      - "9092:9092"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:29092,EXTERNAL://localhost:9092
+      KAFKA_LISTENERS: INTERNAL://0.0.0.0:29092,EXTERNAL://0.0.0.0:9092
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_LOG4J_ROOT_LOGLEVEL: WARN
+      KAFKA_LOG4J_LOGGERS: "kafka=WARN,kafka.controller=WARN,kafka.log.LogCleaner=WARN,state.change.logger=WARN,kafka.producer.async.DefaultEventHandler=WARN"
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    networks:
+      - poc-network
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-broker-api-versions --bootstrap-server localhost:9092 2>/dev/null | grep -q 'localhost:9092'"]
+      interval: 15s
+      timeout: 10s
+      retries: 15
+      start_period: 30s
+
+  # ── Kafka UI ───────────────────────────────────────────────
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: kafka-ui
+    restart: unless-stopped
+    depends_on:
+      kafka:
+        condition: service_healthy
+    ports:
+      - "9080:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: poc-local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
+      LOGGING_LEVEL_ROOT: WARN
+    networks:
+      - poc-network
+
+  # ── Keycloak ───────────────────────────────────────────────
+  keycloak:
+    image: quay.io/keycloak/keycloak:24.0.3
+    container_name: keycloak
+    restart: unless-stopped
+    command: start-dev --import-realm --log-level=WARN
+    environment:
+      KEYCLOAK_ADMIN: admin
+      KEYCLOAK_ADMIN_PASSWORD: admin123
+      KC_DB: dev-mem
+      KC_HEALTH_ENABLED: "true"
+      KC_METRICS_ENABLED: "true"
+      KC_LOG_LEVEL: WARN
+    ports:
+      - "8180:8080"
+    volumes:
+      - ./infrastructure/keycloak/realm-export.json:/opt/keycloak/data/import/realm-export.json:ro
+    networks:
+      - poc-network
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8080/health/ready || exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 15
+      start_period: 60s
+
+  # ── Prometheus ─────────────────────────────────────────────
+  prometheus:
+    image: prom/prometheus:v2.51.2
+    container_name: prometheus
+    restart: unless-stopped
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./infrastructure/monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./infrastructure/monitoring/prometheus/alerts:/etc/prometheus/alerts:ro
+      - prometheus-data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--web.enable-lifecycle'
+      - '--log.level=warn'
+    networks:
+      - poc-network
+
+  # ── Grafana ────────────────────────────────────────────────
+  grafana:
+    image: grafana/grafana:10.4.2
+    container_name: grafana
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin123
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_LOG_LEVEL: warn
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./infrastructure/monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./infrastructure/monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on:
+      - prometheus
+    networks:
+      - poc-network
+
+  # ── Jaeger ─────────────────────────────────────────────────
+  jaeger:
+    image: jaegertracing/all-in-one:1.57
+    container_name: jaeger
+    restart: unless-stopped
+    ports:
+      - "16686:16686"
+      - "4317:4317"
+      - "4318:4318"
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+      LOG_LEVEL: warn
+    networks:
+      - poc-network
+
+  # ──────────────────────────────────────────────────────────────
+  # APPLICATIONS — BUILD DANS DOCKER (multi-stage Dockerfiles)
+  # ──────────────────────────────────────────────────────────────
+
+  # ── Camunda 7 Application ─────────────────────────────────
+  # Build complet Maven 3.9 + JDK 17 dans le container builder
+  camunda7-app:
+    build:
+      context: ./camunda7
+      dockerfile: Dockerfile
+      # Cache Maven dans un volume nommé pour accélérer les rebuilds
+      args:
+        MAVEN_OPTS: "-Dmaven.repo.local=/root/.m2/repository"
+    container_name: camunda7-app
+    image: poc/camunda7-loan:1.0.0
+    restart: unless-stopped
+    depends_on:
+      postgres-camunda:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    ports:
+      - "8080:8080"
+    environment:
+      # Database
+      DB_HOST: postgres-camunda
+      DB_PORT: 5432
+      DB_NAME: camunda7
+      DB_USER: camunda
+      DB_PASSWORD: camunda123
+      # Kafka
+      KAFKA_BOOTSTRAP: kafka:29092
+      # Keycloak (désactivé en mode dev pour simplifier le PoC)
+      KEYCLOAK_URL: http://keycloak:8080
+      KEYCLOAK_REALM: loan-poc
+      # Camunda
+      CAMUNDA_ADMIN_PASSWORD: admin123
+      ENV: docker-local
+      # Désactiver OAuth2 en local pour la démo
+      SPRING_SECURITY_OAUTH2_RESOURCESERVER_JWT_ISSUER_URI: ""
+    networks:
+      - poc-network
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/actuator/health 2>/dev/null | grep -q UP || exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 10
+      start_period: 90s
+
+  # ── Kogito Application ────────────────────────────────────
+  # Build complet Maven 3.9 + Quarkus dans le container builder
+  kogito-app:
+    build:
+      context: ./kogito
+      dockerfile: Dockerfile
+      args:
+        MAVEN_OPTS: "-Dmaven.repo.local=/root/.m2/repository"
+    container_name: kogito-app
+    image: poc/kogito-loan:1.0.0
+    restart: unless-stopped
+    depends_on:
+      postgres-kogito:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    ports:
+      - "8081:8080"
+    environment:
+      # Database
+      DB_HOST: postgres-kogito
+      DB_PORT: 5432
+      DB_NAME: kogito
+      DB_USER: kogito
+      DB_PASSWORD: kogito123
+      # Kafka
+      KAFKA_BOOTSTRAP: kafka:29092
+      # Keycloak (désactivé en dev via profile)
+      KEYCLOAK_URL: http://keycloak:8080
+      KEYCLOAK_REALM: loan-poc
+      # Jaeger / OTEL
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4317
+      # Quarkus profile dev = sécurité désactivée
+      QUARKUS_PROFILE: dev
+      ENV: docker-local
+    networks:
+      - poc-network
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/q/health/live 2>/dev/null | grep -q UP || exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 15
+      start_period: 120s

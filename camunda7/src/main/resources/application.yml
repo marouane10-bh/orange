@@ -1,0 +1,88 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: camunda7-loan-process
+  datasource:
+    url: jdbc:postgresql://${DB_HOST:localhost}:${DB_PORT:5432}/${DB_NAME:camunda7}
+    username: ${DB_USER:camunda}
+    password: ${DB_PASSWORD:camunda123}
+    driver-class-name: org.postgresql.Driver
+    hikari:
+      connection-timeout: 30000
+      maximum-pool-size: 10
+  jpa:
+    hibernate:
+      ddl-auto: none
+    properties:
+      hibernate:
+        dialect: org.hibernate.dialect.PostgreSQLDialect
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP:localhost:9092}
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
+      properties:
+        spring.json.add.type.headers: false
+    consumer:
+      group-id: camunda7-group
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.springframework.kafka.support.serializer.JsonDeserializer
+      auto-offset-reset: earliest
+      properties:
+        spring.json.trusted.packages: "com.poc.camunda.*"
+
+  # Désactiver OAuth2 si pas de Keycloak configuré
+  autoconfigure:
+    exclude:
+      - org.springframework.boot.autoconfigure.security.oauth2.resource.servlet.OAuth2ResourceServerAutoConfiguration
+
+camunda:
+  bpm:
+    history-level: FULL
+    admin-user:
+      id: admin
+      password: ${CAMUNDA_ADMIN_PASSWORD:admin123}
+      first-name: Admin
+    webapp:
+      index-redirect-enabled: true
+    authorization:
+      enabled: false
+    job-execution:
+      enabled: true
+      core-pool-size: 3
+      max-pool-size: 5
+    database:
+      schema-update: true
+    metrics:
+      enabled: true
+
+  # External Task Client
+  bpm.client:
+    base-url: http://localhost:${server.port}/engine-rest
+    async-response-timeout: 1000
+    max-tasks: 10
+    worker-id: camunda7-worker
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,prometheus
+  endpoint:
+    health:
+      show-details: always
+  metrics:
+    export:
+      prometheus:
+        enabled: true
+    tags:
+      application: ${spring.application.name}
+      environment: ${ENV:local}
+
+logging:
+  level:
+    com.poc.camunda: DEBUG
+    org.camunda: WARN
+    org.springframework: WARN

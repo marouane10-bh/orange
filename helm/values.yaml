@@ -1,0 +1,160 @@
+# ================================================================
+# Helm Chart — camunda-kogito-poc
+# values.yaml — Configuration par défaut
+# ADR-008 : Pattern de déploiement Helm/Kustomize (Epic 2.1)
+# ================================================================
+
+global:
+  imageRegistry: localhost:5000
+  imagePullPolicy: Always
+  environment: local
+  project: migration-poc
+
+# ── Kogito Process Service ────────────────────────────────────
+kogito:
+  enabled: true
+  image:
+    repository: poc/kogito-loan-process
+    tag: "1.0.0-SNAPSHOT"
+  replicaCount: 2
+  namespace: kogito-poc
+
+  resources:
+    requests:
+      cpu: "250m"
+      memory: "256Mi"
+    limits:
+      cpu: "500m"
+      memory: "512Mi"
+
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 70
+    targetMemoryUtilizationPercentage: 80
+
+  config:
+    db:
+      host: postgres-kogito
+      port: 5432
+      name: kogito
+    kafka:
+      bootstrap: kafka:29092
+    keycloak:
+      url: http://keycloak:8080
+      realm: loan-poc
+    otel:
+      endpoint: http://jaeger:4317
+
+  ingress:
+    enabled: true
+    host: kogito.poc.local
+    className: nginx
+
+# ── Camunda 7 (Legacy - Coexistence) ─────────────────────────
+camunda7:
+  enabled: true
+  image:
+    repository: camunda7-loan
+    tag: "1.0.0-SNAPSHOT"
+  replicaCount: 1
+  namespace: camunda7-poc
+
+  resources:
+    requests:
+      cpu: "500m"
+      memory: "512Mi"
+    limits:
+      cpu: "1000m"
+      memory: "1Gi"
+
+  config:
+    db:
+      host: postgres-camunda
+      port: 5432
+      name: camunda7
+    kafka:
+      bootstrap: kafka:29092
+
+# ── PostgreSQL ─────────────────────────────────────────────────
+postgresql:
+  camunda:
+    enabled: true
+    image: postgres:15-alpine
+    database: camunda7
+    username: camunda
+    storage: 5Gi
+
+  kogito:
+    enabled: true
+    image: postgres:15-alpine
+    database: kogito
+    username: kogito
+    storage: 5Gi
+
+# ── Kafka (Strimzi en prod, Confluent CP en local) ────────────
+kafka:
+  enabled: true
+  mode: standalone  # standalone | strimzi
+  replicaCount: 1
+  storage: 10Gi
+  topics:
+    - name: loan-notifications
+      partitions: 3
+      retentionMs: 604800000
+    - name: credit-scoring-request
+      partitions: 3
+      retentionMs: 3600000
+    - name: credit-scoring-response
+      partitions: 3
+      retentionMs: 3600000
+    - name: process-events
+      partitions: 6
+      retentionMs: 2592000000
+
+# ── Keycloak ──────────────────────────────────────────────────
+keycloak:
+  enabled: true
+  image: quay.io/keycloak/keycloak:24.0.3
+  adminUsername: admin
+  realm: loan-poc
+  realmImport: true
+
+# ── Observabilité ─────────────────────────────────────────────
+monitoring:
+  prometheus:
+    enabled: true
+    scrapeInterval: 15s
+    storage: 10Gi
+    retentionDays: 15
+
+  grafana:
+    enabled: true
+    adminPassword: admin123
+    dashboards:
+      - migration-poc
+
+  jaeger:
+    enabled: true
+    storage: memory  # memory | elasticsearch en prod
+
+# ── NetworkPolicies (Epic 2.2) ────────────────────────────────
+networkPolicies:
+  enabled: true
+  defaultDenyAll: true
+
+# ── Secrets management ────────────────────────────────────────
+secrets:
+  # En production : utiliser External Secrets Operator
+  # provider: vault | aws-sm | azure-kv
+  provider: kubernetes  # kubernetes secrets (PoC uniquement)
+  externalSecrets:
+    enabled: false
+
+# ── Backup (Epic 2.4) ─────────────────────────────────────────
+backup:
+  enabled: false  # Activer en production
+  schedule: "0 2 * * *"  # 2h du matin
+  retention: 7  # jours
+  storageClass: standard

@@ -1,0 +1,37 @@
+global:
+  scrape_interval:     15s
+  evaluation_interval: 15s
+  external_labels:
+    environment: 'docker-local'
+    project: 'camunda-kogito-migration'
+
+rule_files:
+  - "/etc/prometheus/alerts/*.yml"
+
+scrape_configs:
+  - job_name: 'prometheus'
+    static_configs:
+      - targets: ['localhost:9090']
+
+  - job_name: 'camunda7'
+    metrics_path: '/actuator/prometheus'
+    static_configs:
+      - targets: ['camunda7-app:8080']
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: instance
+        replacement: 'camunda7'
+
+  - job_name: 'kogito'
+    metrics_path: '/q/metrics'
+    static_configs:
+      - targets: ['kogito-app:8080']
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: instance
+        replacement: 'kogito'
+
+  - job_name: 'kafka'
+    static_configs:
+      - targets: ['kafka:9101']
+    honor_labels: true
